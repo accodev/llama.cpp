@@ -359,12 +359,12 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_LOOP_START,                             "%s.loop.start"                             },
     { LLM_KV_LOOP_END,                               "%s.loop.end"                               },
     { LLM_KV_LOOP_COUNT,                             "%s.loop.count"                             },
-    { LLM_KV_MHC_START,                              "%s.mhc.start"                              },
-    { LLM_KV_MHC_END,                                "%s.mhc.end"                                },
-    { LLM_KV_MHC_STREAMS,                            "%s.mhc.streams"                            },
-    { LLM_KV_MHC_ITERATIONS,                         "%s.mhc.iterations"                         },
-    { LLM_KV_MHC_PRE_SCALE,                          "%s.mhc.pre_scale"                          },
-    { LLM_KV_MHC_FIXED_IDENTITY,                     "%s.mhc.fixed_identity"                     },
+    { LLM_KV_MHC_START,                              "%s.hyper_connection.start"                              },
+    { LLM_KV_MHC_END,                                "%s.hyper_connection.end"                                },
+    { LLM_KV_MHC_STREAMS,                            "%s.hyper_connection.count"                            },
+    { LLM_KV_MHC_ITERATIONS,                         "%s.hyper_connection.sinkhorn_iterations"                         },
+    { LLM_KV_MHC_PRE_SCALE,                          "%s.hyper_connection.pre_scale"                          },
+    { LLM_KV_MHC_FIXED_IDENTITY,                     "%s.hyper_connection.fixed_identity"                     },
 
     { LLM_KV_HYPER_CONNECTION_COUNT,                 "%s.hyper_connection.count"                 },
     { LLM_KV_HYPER_CONNECTION_SINKHORN_ITERATIONS,   "%s.hyper_connection.sinkhorn_iterations"   },
@@ -1454,6 +1454,7 @@ bool llm_arch_supports_rs_rollback(const llm_arch & arch) {
         case LLM_ARCH_KIMI_K3:
         case LLM_ARCH_KIMI_K31:
         case LLM_ARCH_QWEN35:
+        case LLM_ARCH_SENSENOVA_LOOP:
         case LLM_ARCH_QWEN35MOE:
         case LLM_ARCH_CLOVER_MOE:
         case LLM_ARCH_QWEN4EXP:
