@@ -25,6 +25,38 @@
 #include "base64.hpp"
 
 #include <algorithm>
+#include <cstdlib>
+
+// per-step phase timers for speculative decoding, enabled with the SPEC_TIMING environment variable
+struct spec_timing_t {
+    bool    on = getenv("SPEC_TIMING") != nullptr;
+    bool    replay = false;
+    int64_t t0 = 0;
+    double  draft = 0, tgt = 0, rep = 0, dproc = 0, samp = 0, upd_tgt = 0, ld_tgt = 0, upd_dft = 0, ld_dft = 0;
+
+    void begin(llama_context * a, llama_context * b = nullptr) {
+        if (!on) { return; }
+        if (a) { llama_synchronize(a); }
+        if (b) { llama_synchronize(b); }
+        t0 = ggml_time_us();
+    }
+    void end(double & acc, llama_context * a, llama_context * b = nullptr) {
+        if (!on) { return; }
+        if (a) { llama_synchronize(a); }
+        if (b) { llama_synchronize(b); }
+        acc += (ggml_time_us() - t0) / 1000.0;
+    }
+    void print() {
+        if (!on) { return; }
+        if (draft + samp > 0) {
+            fprintf(stderr, "SPEC_TIMING draft %.2f tgt %.2f replay %.2f dproc %.2f samp %.2f upd_tgt %.2f ld_tgt %.2f upd_dft %.2f ld_dft %.2f\n",
+                    draft, tgt, rep, dproc, samp, upd_tgt, ld_tgt, upd_dft, ld_dft);
+        }
+        draft = tgt = rep = dproc = samp = upd_tgt = ld_tgt = upd_dft = ld_dft = 0;
+        replay = false;
+    }
+};
+static spec_timing_t g_spec_t;
 #include <cstddef>
 #include <cinttypes>
 #include <deque>
@@ -3609,6 +3641,8 @@ private:
                 break; // stop any further processing
             }
         }
+
+        g_spec_t.print();
     }
 
     // realtime conversations (SERVER_TASK_TYPE_REALTIME) drive their own decode loop, see server_realtime_slot
@@ -3826,7 +3860,9 @@ private:
                                 llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id));
 
                         if (use_ckpt_dft) {
+                            g_spec_t.begin(ctx_tgt, ctx_dft);
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                            g_spec_t.end(g_spec_t.upd_dft, ctx_dft);
                         }
 
                         slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
@@ -3853,9 +3889,11 @@ private:
 
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
+            g_spec_t.begin(ctx_tgt, ctx_dft);
             queue_tasks.yield_to_queue([&]() {
                 common_speculative_draft(spec.get());
             });
+            g_spec_t.end(g_spec_t.draft, ctx_tgt, ctx_dft);
         }
 
         // make checkpoints if needed
@@ -3870,7 +3908,9 @@ private:
 
             if (ctx_dft) {
                 if (use_ckpt_dft) {
+                    g_spec_t.begin(ctx_dft);
                     GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                    g_spec_t.end(g_spec_t.ld_dft, ctx_dft);
                 }
 
                 if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, ckpt.pos_max + 1, -1)) {
@@ -3889,7 +3929,9 @@ private:
                 if (use_ckpt_tgt) {
                     //const int64_t t_start = ggml_time_us();
 
+                    g_spec_t.begin(ctx_tgt);
                     ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                    g_spec_t.end(g_spec_t.upd_tgt, ctx_tgt);
 
                     //const int64_t t_total = ggml_time_us() - t_start;
                     //printf("checkpoint total: %f ms\n", t_total / 1000.0);
@@ -3901,13 +3943,16 @@ private:
                 }
 
                 if (use_ckpt_dft) {
+                    g_spec_t.begin(ctx_dft);
                     ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                    g_spec_t.end(g_spec_t.upd_dft, ctx_dft);
                 }
             }
         });
 
         // update the batch with the sampled/drafted tokens
         iterate(generating, [&](server_slot & slot) {
+            g_spec_t.replay = g_spec_t.replay || slot.spec_is_replay;
             slot.handle_last_sampled_token(batch);
         });
 
@@ -4608,12 +4653,14 @@ private:
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
+        g_spec_t.begin(ctx_tgt, ctx_dft);
         queue_tasks.yield_to_queue([&]() {
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
             }
         });
+        g_spec_t.end(g_spec_t.replay ? g_spec_t.rep : g_spec_t.tgt, ctx_tgt);
 
         if (ret != 0) {
             {
@@ -4673,9 +4720,11 @@ private:
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
         if (spec) {
             bool ok = true;
+            g_spec_t.begin(ctx_tgt, ctx_dft);
             queue_tasks.yield_to_queue([&]() {
                 ok = common_speculative_process(spec.get(), batch.view);
             });
+            g_spec_t.end(g_spec_t.dproc, ctx_tgt, ctx_dft);
 
             if (!ok) {
                 SRV_ERR("%s", "failed to process speculative batch\n");
@@ -4859,6 +4908,7 @@ private:
                 // drafters that fill no distribution fall back here
                 const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
 
+                g_spec_t.begin(slot.ctx_tgt);
                 std::vector<llama_token> accepted;
                 if (!synth_probs.empty()) {
                     // synthetic acceptance replaces verification entirely, so it comes first
@@ -4874,6 +4924,7 @@ private:
                 }
 
                 GGML_ASSERT(accepted.size() >= 1);
+                g_spec_t.end(g_spec_t.samp, slot.ctx_tgt);
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
 
@@ -4897,10 +4948,14 @@ private:
 
                         SLT_DBG(slot, "restoring speculative checkpoint (pos_min = %d, pos_max = %d, size = %zu)\n", ckpt.pos_min, ckpt.pos_max, ckpt.size());
 
+                        g_spec_t.begin(slot.ctx_tgt);
                         GGML_ASSERT(ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                        g_spec_t.end(g_spec_t.ld_tgt, slot.ctx_tgt);
 
                         if (slot.ctx_dft) {
+                            g_spec_t.begin(slot.ctx_dft);
                             GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                            g_spec_t.end(g_spec_t.ld_dft, slot.ctx_dft);
                         }
 
                         slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
